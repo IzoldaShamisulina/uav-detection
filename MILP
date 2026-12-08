@@ -1,0 +1,580 @@
+# -*- coding: utf-8 -*-
+"""
+CODrone Stage 2 — MILP selection + YOLO OBB conversion (all discovered classes).
+
+Selects whole source images only; no augmentation, oversampling or duplicates.
+
+MILP objective (v2.1):
+  - equal number of images in each of the six capture groups;
+  - minimise the *relative* range (max − min) / coverage_floor of object
+    counts for each discovered class across the six groups;
+  - soft lower bound on class coverage so the solver does not collapse
+    to near-empty selections;
+  - weak secondary term that aligns per-group density-bin structure with
+    the global density distribution of the source pool.
+
+Requires: pip install pillow numpy scipy
+"""
+from pathlib import Path
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import xml.etree.ElementTree as ET
+import shutil, csv, math, re
+
+from PIL import Image
+import numpy as np
+from scipy.optimize import milp, Bounds, LinearConstraint
+from scipy.sparse import lil_matrix
+
+# --------------------------- USER SETTINGS ----------------------------------
+
+IMAGE_DIR = Path(r"...")
+LABEL_DIR = Path(r"...")
+
+
+OUTPUT_DIR = Path(r"...")
+MANUAL_GROUP_BY_STEM = {}  # e.g. {"image_stem": "30m_30deg"}
+
+
+CLASSES = {}
+EXCLUDED_LABELS = {"ignored"}
+GROUPS = ["30m_30deg", "30m_90deg", "60m_30deg",
+          "60m_90deg", "100m_30deg", "100m_90deg"]
+DENSITY_BINS = [("1",1,1), ("2-5",2,5), ("6-10",6,10), (">10",11,10**9)]
+
+# Number of images per condition:
+GROUP_KEEP_FRACTION = 0.80
+
+# The lower limit of representation of each class.
+# Calculated based on the maximum achievable number of objects
+# when selecting group_target images from the corresponding group.
+CLASS_COVERAGE_FRACTION = 0.90
+
+# Priorities of the target function:
+# RANGE is the main criterion (minimizing the high-low spread for each class).
+# COVERAGE — penalty for shortfall in the coverage floor.
+# DENSITY is a weak secondary criterion for density structure.
+WEIGHT_CLASS_RANGE = 10.0
+WEIGHT_COVERAGE = 5.0
+WEIGHT_DENSITY = 0.01
+
+TIME_LIMIT_SECONDS = 600
+MIP_RELATIVE_GAP = 0.01
+# -----------------------------------------------------------------------------
+
+@dataclass
+class Obj:
+    cls: str
+    pts: list
+
+@dataclass
+class ImageRec:
+    image: Path
+    xml: Path
+    group: str
+    width: int
+    height: int
+    objects: list
+    counts: Counter
+    density_bin: str
+
+def local(tag):
+    return tag.split("}")[-1].lower()
+
+def get_group(path):
+    if MANUAL_GROUP_BY_STEM.get(path.stem) in GROUPS:
+        return MANUAL_GROUP_BY_STEM[path.stem]
+    s = path.stem.lower().replace("°", "deg")
+    m = re.search(r"(?<!\d)(30|60|100)\s*m.*?(30|90)\s*(?:c|deg)?(?!\d)", s)
+    if m:
+        return f"{m.group(1)}m_{m.group(2)}deg"
+    m = re.search(r"(?<!\d)(30|90)\s*(?:c|deg).*?(30|60|100)\s*m(?!\d)", s)
+    if m:
+        return f"{m.group(2)}m_{m.group(1)}deg"
+    return None
+
+def get_xml_object_name(node):
+    for e in node.iter():
+        if local(e.tag) in {"name", "class", "classname", "label"} and e.text:
+            return e.text.strip().lower()
+    return None
+
+def discover_classes(xml_paths):
+    found = set()
+    for path in xml_paths:
+        try:
+            root = ET.parse(path).getroot()
+        except Exception:
+            continue
+        for node in root.iter():
+            if local(node.tag) == "object":
+                name = get_xml_object_name(node)
+                if name and name not in EXCLUDED_LABELS:
+                    found.add(name)
+    if not found:
+        raise RuntimeError("No trainable class name found in XML.")
+    return {name: idx for idx, name in enumerate(sorted(found))}
+
+def parse_xml(path):
+    root = ET.parse(path).getroot()
+    out, malformed = [], 0
+    for node in root.iter():
+        if local(node.tag) != "object":
+            continue
+        name = get_xml_object_name(node)
+        if not name or name in EXCLUDED_LABELS or name not in CLASSES:
+            continue
+        vals = {}
+        for e in node.iter():
+            t = local(e.tag)
+            if t in {f"x{i}" for i in range(4)} | {f"y{i}" for i in range(4)}:
+                try:
+                    vals[t] = float(e.text)
+                except (TypeError, ValueError):
+                    pass
+        if not all(k in vals for i in range(4) for k in (f"x{i}", f"y{i}")):
+            malformed += 1
+            continue
+        pts = [(vals[f"x{i}"], vals[f"y{i}"]) for i in range(4)]
+        out.append(Obj(name, pts))
+    return out, malformed
+
+def area(p):
+    return abs(sum(p[i][0]*p[(i+1)%4][1]-p[(i+1)%4][0]*p[i][1] for i in range(4)))/2
+
+def geometry_reason(obj, w, h):
+    p = obj.pts
+    if any(not math.isfinite(v) for xy in p for v in xy): return "non_finite"
+    if len(set((round(x,6),round(y,6)) for x,y in p)) != 4: return "repeated_vertices"
+    if area(p) <= 1e-6: return "zero_area"
+    if any(x < 0 or x > w or y < 0 or y > h for x,y in p): return "out_of_bounds"
+    return None
+
+def get_density(n):
+    for label, lo, hi in DENSITY_BINS:
+        if lo <= n <= hi: return label
+    return ">10"
+
+def scan():
+    idir, ldir = IMAGE_DIR, LABEL_DIR
+    if not idir.is_dir() or not ldir.is_dir():
+        raise FileNotFoundError(
+            "Check IMAGE_DIR and LABEL_DIR. Existing \n folders are expected"
+            f"Images: {idir}\nXML markup: {ldir}"
+        )
+    ims = {p.stem:p for p in idir.iterdir() if p.is_file() and p.suffix.lower() in
+           {".jpg",".jpeg",".png",".bmp",".tif",".tiff"}}
+    xmls = {p.stem:p for p in ldir.iterdir() if p.is_file() and p.suffix.lower()==".xml"}
+    global CLASSES
+    CLASSES = discover_classes(xmls.values())
+    print(f"Classes detected ({len(CLASSES)}): {list(CLASSES.keys())}")
+
+    issues, exclusions, records = [], Counter(), []
+    for stem in sorted(ims.keys() | xmls.keys()):
+        if stem not in ims or stem not in xmls:
+            issues.append({"file":stem,"reason":"missing_image_or_xml"}); continue
+        ip, xp = ims[stem], xmls[stem]
+        group = get_group(ip)
+        if group not in GROUPS:
+            issues.append({"file":ip.name,"reason":"unknown_group"}); continue
+        try:
+            with Image.open(ip) as im:
+                w,h=im.size
+                im.verify()
+            objs, malformed = parse_xml(xp)
+        except Exception as e:
+            issues.append({"file":ip.name,"reason":f"read_error: {e}"}); continue
+        if malformed: exclusions["malformed_xml_object"] += malformed
+        valid=[]
+        for o in objs:
+            reason=geometry_reason(o,w,h)
+            if reason: exclusions[reason]+=1
+            else: valid.append(o)
+        if not valid:
+            issues.append({"file":ip.name,"reason":"no_valid_target_objects"}); continue
+        counts=Counter(o.cls for o in valid)
+        records.append(ImageRec(ip,xp,group,w,h,valid,counts,get_density(len(valid))))
+    return records, issues, exclusions
+
+def optimize(records):
+    bygroup = {
+        g: [i for i, r in enumerate(records) if r.group == g]
+        for g in GROUPS
+    }
+
+    empty = [g for g in GROUPS if not bygroup[g]]
+    if empty:
+        raise RuntimeError(f"There are no images in groups: {empty}")
+
+    n = len(records)
+
+    group_target = max(
+        1,
+        math.floor(min(len(v) for v in bygroup.values())
+                   * GROUP_KEEP_FRACTION)
+    )
+
+    # The maximum achievable number of objects of each class
+    # when selecting exactly group_target images in each group.
+    # Balance only classes that are feasible in ALL six conditions.
+    # Other classes remain in the exported labels but are not allowed to
+    # distort the experimental selection or be driven to zero by the range term.
+    balance_classes = []
+    coverage_targets = {cls: 0 for cls in CLASSES}
+
+    for cls in CLASSES:
+        max_counts = []
+
+        for g in GROUPS:
+            values = sorted(
+                [records[i].counts[cls] for i in bygroup[g]],
+                reverse=True
+            )
+            max_possible = sum(values[:group_target])
+            max_counts.append(max_possible)
+
+        minimum_feasible = min(max_counts)
+
+        if minimum_feasible > 0:
+            balance_classes.append(cls)
+            coverage_targets[cls] = max(
+                1, math.floor(minimum_feasible * CLASS_COVERAGE_FRACTION)
+            )
+
+    if not balance_classes:
+        raise RuntimeError(
+           "No class is represented in all six groups. "
+           "Check the grouping and the original markup."
+        )
+
+    print(f"Classes involved in balancing: {balance_classes}")
+    print(f"Classes saved without balancing: "
+          f"{[c for c in CLASSES if c not in balance_classes]}")
+
+    # The total target percentage of images in each density range.
+    bins = [x[0] for x in DENSITY_BINS]
+    global_density = Counter(r.density_bin for r in records)
+
+    density_targets = {
+        b: group_target * global_density[b] / len(records)
+        for b in bins
+    }
+
+    # Variables:
+    # x_i — binary image selection.
+    # For each class:
+    #   low_c, high_c — the minimum and maximum number of objects in groups.
+    #   slack_c_g     — shortfall to the minimum representation of the class.
+    # For density:
+    #   d_plus, d_minus — an absolute deviation from the goal.
+
+    next_var = n
+
+    class_vars = {}
+
+    for cls in balance_classes:
+        low = next_var
+        high = next_var + 1
+        next_var += 2
+
+        deficits = {}
+
+        for g in GROUPS:
+            deficits[g] = next_var
+            next_var += 1
+
+        class_vars[cls] = {
+            "low": low,
+            "high": high,
+            "deficits": deficits
+        }
+
+    density_vars = {}
+
+    for g in GROUPS:
+        for b in bins:
+            density_vars[(g, b)] = (
+                next_var,
+                next_var + 1
+            )
+            next_var += 2
+
+    nv = next_var
+
+    objective = np.zeros(nv)
+    integrality = np.zeros(nv, dtype=int)
+
+    integrality[:n] = 1
+
+    lb = np.zeros(nv)
+    ub = np.full(nv, np.inf)
+    ub[:n] = 1
+
+    # Goal: To minimize the relative range (high - low)/scale
+    # separately for each class.
+    # Scale = floor class coverage to people / motor / car
+    # made a comparable contribution regardless of the absolute number of objects.
+    for cls in balance_classes:
+        v = class_vars[cls]
+        target = coverage_targets[cls]
+        scale = max(1.0, float(target))
+
+        objective[v["high"]] += WEIGHT_CLASS_RANGE / scale
+        objective[v["low"]]  -= WEIGHT_CLASS_RANGE / scale
+
+        for g in GROUPS:
+            objective[v["deficits"][g]] += (
+                WEIGHT_COVERAGE / scale
+            )
+
+    # Secondary goal: to bring the density closer to the overall structure
+    # the distribution of images across four ranges.
+    for g in GROUPS:
+        for b in bins:
+            d_plus, d_minus = density_vars[(g, b)]
+
+            scale = max(density_targets[b], 1.0)
+
+            objective[d_plus]  = WEIGHT_DENSITY / scale
+            objective[d_minus] = WEIGHT_DENSITY / scale
+
+    rows = []
+    lows = []
+    highs = []
+
+    # Limitation 1: The same number of images in each group.
+    for g in GROUPS:
+        rows.append({
+            i: 1.0 for i in bygroup[g]
+        })
+        lows.append(group_target)
+        highs.append(group_target)
+
+    # Constraints 2: the range of objects of each class + coverage floor.
+    for cls in balance_classes:
+        v = class_vars[cls]
+        target = coverage_targets[cls]
+
+        for g in GROUPS:
+            indices = bygroup[g]
+
+            # count_g <= high
+            row = {
+                i: float(records[i].counts[cls])
+                for i in indices
+                if records[i].counts[cls] != 0
+            }
+            row[v["high"]] = -1.0
+
+            rows.append(row)
+            lows.append(-np.inf)
+            highs.append(0.0)
+
+            # count_g >= low
+            row = {
+                i: float(records[i].counts[cls])
+                for i in indices
+                if records[i].counts[cls] != 0
+            }
+            row[v["low"]] = -1.0
+
+            rows.append(row)
+            lows.append(0.0)
+            highs.append(np.inf)
+
+            # count_g + deficit >= coverage_target
+            row = {
+                i: float(records[i].counts[cls])
+                for i in indices
+                if records[i].counts[cls] != 0
+            }
+            row[v["deficits"][g]] = 1.0
+
+            rows.append(row)
+            lows.append(target)
+            highs.append(np.inf)
+
+    # Limitations 3: Density balance.
+    for g in GROUPS:
+        for b in bins:
+            d_plus, d_minus = density_vars[(g, b)]
+
+            row = {}
+
+            for i in bygroup[g]:
+                if records[i].density_bin == b:
+                    row[i] = 1.0
+
+            row[d_plus]  = -1.0
+            row[d_minus] =  1.0
+
+            target = density_targets[b]
+
+            rows.append(row)
+            lows.append(target)
+            highs.append(target)
+
+    # Construction of a sparse constraint matrix.
+    A = lil_matrix((len(rows), nv))
+
+    for ri, row in enumerate(rows):
+        for ci, value in row.items():
+            A[ri, ci] = value
+
+    result = milp(
+        c=objective,
+        integrality=integrality,
+        bounds=Bounds(lb, ub),
+        constraints=LinearConstraint(
+            A.tocsr(),
+            np.array(lows),
+            np.array(highs)
+        ),
+        options={
+            "time_limit": TIME_LIMIT_SECONDS,
+            "mip_rel_gap": MIP_RELATIVE_GAP
+        }
+    )
+
+    if result.x is None:
+        raise RuntimeError(
+            f"MILP has not found a valid solution: {result.message}"
+        )
+
+    chosen = [
+        records[i]
+        for i, value in enumerate(result.x[:n])
+        if value >= 0.5
+    ]
+
+    if len(chosen) != group_target * len(GROUPS):
+        raise RuntimeError(
+            f"Incorrect number of frames: {len(chosen)}"
+        )
+
+    selected_counts = {
+        g: sum(1 for r in chosen if r.group == g)
+        for g in GROUPS
+    }
+
+    if any(v != group_target for v in selected_counts.values()):
+        raise RuntimeError(
+            f"The equality of the number of frames is violated: {selected_counts}"
+        )
+
+    return (
+        chosen,
+        result,
+        group_target,
+        coverage_targets,
+        density_targets,
+        balance_classes
+    )
+
+def write_csv(path, rows, fields=None):
+    if fields is None: fields=list(rows[0]) if rows else []
+    with path.open("w",newline="",encoding="utf-8-sig") as f:
+        w=csv.DictWriter(f,fieldnames=fields); w.writeheader(); w.writerows(rows)
+
+def write_label(rec,dest):
+    lines=[]
+    for o in rec.objects:
+        xy=[]
+        for x,y in o.pts: xy.extend([x/rec.width,y/rec.height])
+        if len(xy)!=8 or any(not math.isfinite(v) or v<0 or v>1 for v in xy):
+            raise ValueError(f"YOLO OBB coordinate check failed: {rec.image.name}")
+        lines.append(str(CLASSES[o.cls])+" "+" ".join(f"{v:.8f}" for v in xy))
+    dest.write_text("\n".join(lines)+"\n",encoding="utf-8")
+    return len(lines)
+
+def main():
+    print("CODRONE — STAGE 2: MILP BALANCING + YOLO OBB (ALL CLASSES)")
+    records,issues,exclusions=scan()
+    print(f"Candidates after verification: {len(records)}")
+    chosen, res, per_group, class_targets, density_targets, balance_classes = optimize(records)
+    if OUTPUT_DIR.exists() and any(OUTPUT_DIR.iterdir()):
+        raise FileExistsError(f"The folder already exists and is not empty.: {OUTPUT_DIR}. Specify a new OUTPUT_DIR.")
+    (OUTPUT_DIR/"images").mkdir(parents=True,exist_ok=True)
+    (OUTPUT_DIR/"labels").mkdir()
+    (OUTPUT_DIR/"reports").mkdir()
+    (OUTPUT_DIR/"classes.txt").write_text(
+        "\\n".join(CLASSES.keys()) + "\\n", encoding="utf-8"
+    )
+    (OUTPUT_DIR/"classes.yaml").write_text(
+        "names:\\n" + "".join(
+            f"  {class_id}: {class_name}\\n"
+            for class_name, class_id in CLASSES.items()
+        ),
+        encoding="utf-8"
+    )
+    class_rows=[]; density_rows=[]; group_rows=[]; selected_rows=[]
+    group_counts=Counter(); dens=Counter(); total=Counter()
+    nobj=0
+    for r in chosen:
+        shutil.copy2(r.image,OUTPUT_DIR/"images"/r.image.name)
+        write_label(r,OUTPUT_DIR/"labels"/(r.image.stem+".txt"))
+        nobj+=len(r.objects); total.update(r.counts); group_counts[r.group]+=1
+        dens[(r.group,r.density_bin)]+=1
+        selected_row = {"image": r.image.name, "group": r.group,
+                        "objects": len(r.objects), "density_bin": r.density_bin}
+        for cls in CLASSES:
+            selected_row[cls] = r.counts[cls]
+        selected_rows.append(selected_row)
+    for g in GROUPS:
+        subset=[r for r in chosen if r.group==g]
+        gr={"group":g,"images":len(subset),"objects":sum(len(r.objects) for r in subset)}
+        for cls in CLASSES: gr[cls]=sum(r.counts[cls] for r in subset)
+        group_rows.append(gr)
+        for cls in CLASSES:
+            class_rows.append({
+                "group": g,
+                "class": cls,
+                "objects": gr[cls],
+                "coverage_floor": class_targets[cls],
+                "deviation_from_floor": gr[cls] - class_targets[cls]
+            })
+        for b,_,_ in DENSITY_BINS:
+            density_rows.append({
+                "group": g,
+                "density_bin": b,
+                "images": dens[(g,b)],
+                "target": round(density_targets[b], 2)
+            })
+    rep=OUTPUT_DIR/"reports"
+    write_csv(rep/"selected_images.csv",selected_rows)
+    write_csv(rep/"group_summary.csv",group_rows)
+    write_csv(rep/"class_by_group.csv",class_rows)
+    write_csv(rep/"density_by_group.csv",density_rows)
+    write_csv(rep/"scan_issues.csv",issues,["file","reason"])
+    write_csv(rep/"excluded_objects.csv",[{"reason":k,"count":v} for k,v in exclusions.items()])
+    lines=["CODRONE — MILP SUMMARY (ALL CLASSES)","="*50, f"Classes ({len(CLASSES)}): {CLASSES}", f"Balanced classes: {balance_classes}", f"Candidates: {len(records)}",
+           f"Selected: {len(chosen)}",f"Images per group: {per_group}",f"Objects: {nobj}",
+           f"MILP status: {res.status}; {res.message}",f"Objective: {res.fun}",
+           f"Class coverage floors: {class_targets}","","GROUP SUMMARY"]
+    for x in group_rows: lines.append(str(x))
+
+    lines += ["", "CLASS BALANCE RANGE"]
+    for cls in CLASSES:
+        values = [row[cls] for row in group_rows]
+        lines.append(
+            f"{cls}: min={min(values)}, "
+            f"max={max(values)}, "
+            f"range={max(values)-min(values)}"
+        )
+
+    lines += ["","CLASS COUNTS BY GROUP"]
+    for x in class_rows: lines.append(str(x))
+    lines += ["","DENSITY BY GROUP"]
+    for x in density_rows: lines.append(str(x))
+    lines += ["","EXCLUDED OBJECTS"]+[f"{k}: {v}" for k,v in exclusions.items()]
+    lines += [f"Scan issues: {len(issues)}",
+              "Whole images selected; all valid target objects in selected images retained.",
+              f"Class mapping: {OUTPUT_DIR / 'classes.txt'}",
+              f"Excluded annotation labels: {sorted(EXCLUDED_LABELS)}",
+              "Whole images selected; all valid non-ignored objects in selected images retained.",
+              "No augmentation, oversampling, duplicated images, or train/val/test split."]
+    (rep/"stage2_MILP_summary.txt").write_text("\n".join(lines),encoding="utf-8")
+    print("\n".join(lines))
+
+if __name__=="__main__":
+    main()
